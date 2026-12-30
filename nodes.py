@@ -1,6 +1,7 @@
-"""ComfyUI node for Stem Fission (Meta AI) music source separation.
+"""ComfyUI nodes for Stem Fission (Meta AI) music source separation.
 
-Splits an AUDIO input into vocals, drums, bass and other stems.
+Splits an AUDIO input into vocals, drums, bass and other stems, and removes
+the reverb from isolated vocals.
 The stem_fission package is imported lazily so ComfyUI still starts
 when the package is not installed.
 """
@@ -14,6 +15,11 @@ import torch
 STEMS = ("vocals", "drums", "bass", "other")
 MODELS = ["v1-Small", "v1-Large"]
 QUALITIES = ["medium", "high", "highest"]
+
+DEREVERB_MODEL = "dereverb-v1-Large"
+DEREVERB_STEMS = ("vocals", "reverb")
+# "high" only adds refinement passes, which this model does not use: it would equal "medium".
+DEREVERB_QUALITIES = ["medium", "highest"]
 
 # Only one model is kept in memory at a time to save VRAM.
 _CACHE = {}
@@ -154,6 +160,30 @@ def _load_separator(model_name):
     return separator
 
 
+def _run(audio, model, quality, stem_names):
+    """Separate audio with a model and return one AUDIO output per stem name."""
+    from stem_fission.pipeline import QUALITY
+
+    separator = _load_separator(model)
+    separator.passes, separator.overlap = QUALITY[quality]
+
+    waveform = audio["waveform"]
+    sample_rate = int(audio["sample_rate"])
+    if waveform.ndim == 3:
+        waveform = waveform[0]
+    waveform = waveform.detach().to("cpu", torch.float32)
+    if waveform.shape[0] > 2:
+        waveform = waveform[:2]
+
+    stems = _separate_with_progress(separator, waveform, sample_rate)
+
+    outputs = []
+    for name in stem_names:
+        wav = stems[name].detach().to("cpu", torch.float32).unsqueeze(0)
+        outputs.append({"waveform": wav, "sample_rate": sample_rate})
+    return tuple(outputs)
+
+
 class StemFissionSeparate:
     """Separate a song into vocals, drums, bass and other stems."""
 
@@ -178,32 +208,42 @@ class StemFissionSeparate:
     )
 
     def separate(self, audio, model, quality):
-        from stem_fission.pipeline import QUALITY
+        return _run(audio, model, quality, STEMS)
 
-        separator = _load_separator(model)
-        separator.passes, separator.overlap = QUALITY[quality]
 
-        waveform = audio["waveform"]
-        sample_rate = int(audio["sample_rate"])
-        if waveform.ndim == 3:
-            waveform = waveform[0]
-        waveform = waveform.detach().to("cpu", torch.float32)
-        if waveform.shape[0] > 2:
-            waveform = waveform[:2]
+class StemFissionDereverb:
+    """Remove the reverb from isolated vocals."""
 
-        stems = _separate_with_progress(separator, waveform, sample_rate)
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "audio": ("AUDIO", {"tooltip": "Isolated vocals, such as the vocals output of Stem Fission Separate."}),
+                "quality": (DEREVERB_QUALITIES, {"default": "highest"}),
+            }
+        }
 
-        outputs = []
-        for name in STEMS:
-            wav = stems[name].detach().to("cpu", torch.float32).unsqueeze(0)
-            outputs.append({"waveform": wav, "sample_rate": sample_rate})
-        return tuple(outputs)
+    RETURN_TYPES = ("AUDIO", "AUDIO")
+    RETURN_NAMES = DEREVERB_STEMS
+    FUNCTION = "dereverb"
+    CATEGORY = "audio/Stem Fission"
+    DESCRIPTION = (
+        "Removes the reverb from isolated vocals with Meta AI Stem Fission (dereverb-v1-Large). "
+        "Use it on a vocals stem, not on a full song. "
+        "Outputs the dry vocals and the removed reverb. "
+        "3.6 GB weights, downloaded on first use. Needs about 7 GB of VRAM."
+    )
+
+    def dereverb(self, audio, quality):
+        return _run(audio, DEREVERB_MODEL, quality, DEREVERB_STEMS)
 
 
 NODE_CLASS_MAPPINGS = {
     "StemFissionSeparate": StemFissionSeparate,
+    "StemFissionDereverb": StemFissionDereverb,
 }
 
 NODE_DISPLAY_NAME_MAPPINGS = {
     "StemFissionSeparate": "Stem Fission Separate",
+    "StemFissionDereverb": "Stem Fission Dereverb",
 }
